@@ -27,8 +27,9 @@ public class GameSetup
 	
 	/**
 	 * Compile and display the specified description with the corresponding menu options.
+	 * @return The compilation report, including any errors and their locations.
 	 */
-	public static void compileAndShowGame(final PlayerApp app, final String desc, final boolean debug)
+	public static Report compileAndShowGame(final PlayerApp app, final String desc, final boolean debug)
 	{
 		final Description gameDescription = new Description(desc);
 		final Report report = new Report();
@@ -56,6 +57,8 @@ public class GameSetup
 		
 		// Try to make Java run GC in case previous game occupied a lot of memory
 		System.gc();
+		
+		return report;
 	}
 	
 	//-------------------------------------------------------------------------

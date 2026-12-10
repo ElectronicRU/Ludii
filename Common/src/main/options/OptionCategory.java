@@ -146,6 +146,7 @@ public class OptionCategory
 		str = extractHeading(str);
 		str = extractTag(str);
 		str = extractArgTags(str);
+		final int base = strIn.length() - str.length();  // the extract methods only remove text from the front
 		
 //		System.out.println("Option category so far: " + toString());
 //		System.out.println("Now processing:\n" + str);
@@ -160,6 +161,7 @@ public class OptionCategory
 			throw new Exception("Couldn't close option bracket '>' in " + str.substring(c));
 		
 		String optionList = str.substring(c+1, cc);
+		int listOffset = base + c + 1;  // offset of optionList within strIn
 //		System.out.println("Option list: " + optionList);
 		
 		while (true)
@@ -178,12 +180,17 @@ public class OptionCategory
 			final String optionString = optionList.substring(c, cc);
 //			System.out.println("Option string is: " + optionString);
 			
-			final Option option = new Option(optionString, this);
+			final Option option = new Option(optionString, this, listOffset + c);
 			options.add(option);
 			
 //			System.out.println("Option is: " + option);
 			
-			optionList = optionList.substring(c+1).trim();
+			final String rest = optionList.substring(c+1);
+			int lead = 0;
+			while (lead < rest.length() && rest.charAt(lead) <= ' ')
+				lead++;
+			listOffset += c + 1 + lead;
+			optionList = rest.trim();
 		}
 	}
 	

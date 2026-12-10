@@ -36,6 +36,15 @@ public class Token
 	/** Arguments for the token. */
 	private final List<Token> arguments = new ArrayList<Token>();
 
+	/** 
+	 * Location in the raw game description of this token's head: "(name" for
+	 * classes, "{" for arrays, the whole token for terminals. Null if unknown. 
+	 */
+	private SourceLocation location = null;
+
+	/** Expanded text this token was decomposed from, with locations (may be null). */
+	private final SourceString source;
+
 	// Formatting details.
 	// 78 chars should keep descriptions within page margin of Language Reference.
 	public static final int MAX_CHARS = 78;  //80; 
@@ -50,7 +59,28 @@ public class Token
 	 */
 	public Token(final String str, final Report report)
 	{
-		decompose(str, report);
+		this.source = null;
+		decompose(str, 0, report);
+	}
+
+	/**
+	 * Constructor. 
+	 * Decomposes a source string into a token tree, recording where each token
+	 * came from in the raw game description.
+	 */
+	public Token(final SourceString str, final Report report)
+	{
+		this.source = str;
+		decompose(str.text(), 0, report);
+	}
+
+	/**
+	 * Constructor for a sub-token, starting at the given offset in the source.
+	 */
+	private Token(final String str, final SourceString source, final int offset, final Report report)
+	{
+		this.source = source;
+		decompose(str, offset, report);
 	}
 
 	//-------------------------------------------------------------------------
@@ -78,6 +108,32 @@ public class Token
 	public List<Token> arguments()
 	{
 		return Collections.unmodifiableList(arguments);
+	}
+
+	/**
+	 * @return Location in the raw game description of this token's head:
+	 *         "(name" for classes, "{" for arrays, the whole token for terminals.
+	 *         Null if not known.
+	 */
+	public SourceLocation location()
+	{
+		return location;
+	}
+
+	/** @return Location of source chars from..to-1, if known. */
+	private SourceLocation sourceLocation(final int from, final int to)
+	{
+		if (source == null || from < 0 || from >= source.length())
+			return null;
+		return source.location(from, Math.min(to, source.length()));
+	}
+
+	private static int leadingSpace(final String str)
+	{
+		int c = 0;
+		while (c < str.length() && str.charAt(c) <= ' ')
+			c++;
+		return c;
 	}
 	
 	//-------------------------------------------------------------------------
@@ -176,20 +232,34 @@ public class Token
 	
 	public void decompose(final String strIn, final Report report)
 	{
+		decompose(strIn, 0, report);
+	}
+
+	/**
+	 * @param offset Position of strIn in the source text.
+	 */
+	private void decompose(final String strIn, final int offset, final Report report)
+	{
 		String str = new String(strIn).trim();
+		int pos = offset + leadingSpace(strIn);  // position of str in the source text
 
 		//System.out.println("Decomposing: " + str);
 		
 		if (str.isEmpty())
 		{
-			report.addError("Can't decompose token from empty string.");
+			report.addError("Can't decompose token from empty string.", sourceLocation(offset, offset + 1));
 			return;
 		}
 
 		if (StringRoutines.isName(str))
+		{
+			final int len = str.length();
 			str = consumeParameterName(str, 0, true);
+			pos += len - str.length();  // label removed from the front
+		}
 
 		String argsString = null;
+		int argsPos = pos;
 				
 		final char ch = str.charAt(0);
 		if (ch == '"')
@@ -197,6 +267,7 @@ public class Token
 			//System.out.println("Is string: " + str);
 
 			consumeString(str);
+			location = sourceLocation(pos, pos + endOfString(str) + 1);
 			return;
 		}
 		else if (ch == '(')
@@ -221,7 +292,7 @@ public class Token
 //				System.out.println("numOpen=" + numOpen + ", numClosed=" + numClosed);
 //				System.out.println("strIn:\n" + strIn);
 				
-				report.addError("No closing bracket ')' for clause '" + Report.clippedString(str, 20) + "'.");
+				report.addError("No closing bracket ')' for clause '" + Report.clippedString(str, 20) + "'.", sourceLocation(pos, pos + 1));
 			
 				return;
 				
@@ -234,6 +305,13 @@ public class Token
 				str = str.substring(1, cb);  // trim brackets
 			}
 			argsString = consumeToken(str);
+			location = sourceLocation(pos, pos + 1 + (name == null ? 0 : name.length()));
+			
+			// Position of the arguments (consumeToken() trims them)
+			int trailing = 0;
+			while (trailing < str.length() && str.charAt(str.length() - 1 - trailing) <= ' ')
+				trailing++;
+			argsPos = pos + 1 + str.length() - trailing - (argsString == null ? 0 : argsString.length());
 		}
 		else if (ch == '{')
 		{
@@ -246,7 +324,7 @@ public class Token
 //				System.out.println("** Token.decompose(): No closing bracket '}' for clause: " + str);
 //				System.out.println("strIn:\n" + strIn);
 				
-				report.addError("No closing bracket '}' for clause '" + Report.clippedString(str, 20) + "'.");
+				report.addError("No closing bracket '}' for clause '" + Report.clippedString(str, 20) + "'.", sourceLocation(pos, pos + 1));
 			
 				return;
 			}
@@ -254,11 +332,14 @@ public class Token
 			str = str.substring(1, cb);  // trim brackets
 			
 			argsString = new String(str);
+			location = sourceLocation(pos, pos + 1);
+			argsPos = pos + 1;
 		}
 		else if (ch != ' ')
 		{
 			//System.out.println("Is terminal: " + str);
 			consumeToken(str);
+			location = sourceLocation(pos, pos + Math.max(1, name.length()));
 			return;
 		}
 		else
@@ -269,18 +350,41 @@ public class Token
 //		System.out.println("Splitting args...");
 		
 		if (argsString != null)
-			handleArgs(argsString, report);
+			handleArgs(argsString, argsPos, report);
+	}
+
+	/** @return Index of the closing quote of the string at the start of str (as in consumeString()). */
+	private static int endOfString(final String str)
+	{
+		int c = 1;
+		while (c < str.length())
+		{
+			if (str.charAt(c) == '"' && str.charAt(c-1) != '\\')
+				break;
+			c++;
+		}
+		return c;
 	}
 	
 	//-------------------------------------------------------------------------
 	
 	void handleArgs(final String strIn, final Report report)
 	{
+		handleArgs(strIn, 0, report);
+	}
+
+	/**
+	 * @param offset Position of strIn in the source text.
+	 */
+	private void handleArgs(final String strIn, final int offset, final Report report)
+	{
 		String str = new String(strIn);
+		int pos = offset;  // position of str in the source text
 //		String prevStr = strIn;
 		
 		while (!str.isEmpty())
 		{
+			pos += leadingSpace(str);
 			str = str.trim();
 			if (str.isEmpty())
 				break;
@@ -300,7 +404,7 @@ public class Token
 			if (c >= str.length())
 			{
 				final String msg = "Named arg with no value \"" + str + "\". Null arg to define?";
-				report.addWarning(msg);
+				report.addWarning(msg, sourceLocation(pos, pos + str.length()));
 				//System.out.println(msg);
 				break;
 			}
@@ -345,18 +449,19 @@ public class Token
 //					System.out.println("strIn:\n" + strIn);
 					
 					report.addError("No closing quote '\"' for token arg '" + 
-									Report.clippedString(str.substring(c), 20) + "'.");
+									Report.clippedString(str.substring(c), 20) + "'.", sourceLocation(pos + c, pos + c + 1));
 					return;
 				}
 				
 				if (str.substring(0, cc+1).trim().isEmpty())
 					System.out.println("A - Empty substring.");
 				
-				final Token sub = new Token(str.substring(0, cc+1), report);  //, this);
+				final Token sub = new Token(str.substring(0, cc+1), source, pos, report);  //, this);
 				arguments.add(sub);
 //				System.out.println("+ Created sub: " + sub.token);				
 //				c = cc+1;
 				str = str.substring(cc+1);
+				pos += cc+1;
 			}
 			else if (ch == '{')
 			{
@@ -369,19 +474,20 @@ public class Token
 //					System.out.println("** Token.handleArgs(): No closing bracket '}' for: " + str.substring(c));
 //					System.out.println("strIn:\n" + strIn);
 					
-					report.addError("No closing bracket '}' for token arg '" + Report.clippedString(str.substring(c), 20) + "'.");
+					report.addError("No closing bracket '}' for token arg '" + Report.clippedString(str.substring(c), 20) + "'.", sourceLocation(pos + c, pos + c + 1));
 					return;
 				}
 				
 				if (str.substring(0, cb+1).trim().isEmpty())
 					System.out.println("B - Empty substring.");
 
-				final Token sub = new Token(str.substring(0, cb+1), report);
+				final Token sub = new Token(str.substring(0, cb+1), source, pos, report);
 				arguments.add(sub);
 //				System.out.println("+ Created sub: " + sub.token);
 				//c = cb + 1;
 				
 				str = str.substring(cb+1);
+				pos += cb+1;
 			}
 			else if (ch == '(')
 			{
@@ -394,7 +500,7 @@ public class Token
 //					System.out.println("** Token.handleArgs(): No closing bracket ')' for: " + str.substring(c));
 					
 					report.addError("No closing bracket ')' for token arg '" + 
-									Report.clippedString(str.substring(c), 20) + "'.");
+									Report.clippedString(str.substring(c), 20) + "'.", sourceLocation(pos + c, pos + c + 1));
 					return;
 					
 					//str = str.substring(1);
@@ -406,11 +512,12 @@ public class Token
 					if (str.substring(0, cb+1).trim().isEmpty())
 						System.out.println("C - Empty substring.");
 
-					final Token sub = new Token(str.substring(0, cb+1), report);
+					final Token sub = new Token(str.substring(0, cb+1), source, pos, report);
 					arguments.add(sub);
 //					System.out.println("+ Created sub: " + sub.token);
 //					c = cb + 1;
 					str = str.substring(cb+1);
+					pos += cb+1;
 				}
 			}
 			else if (ch != ' ')
@@ -427,21 +534,21 @@ public class Token
 //					System.out.println("** Can't handle empty arg substring (prevStr=\"" + prevStr + "\").");
 //					System.out.println("** strIn=" + strIn);
 //					System.out.println("** Maybe a wrong bracket type, or incorrect use of commas as list separators?");
-					str = str.substring(1);
-					
 					report.addError("Empty substring from '" + Report.clippedString(strIn, 20) + 
-									"'. Maybe a wrong bracket type '}'?");
+									"'. Maybe a wrong bracket type '}'?", sourceLocation(pos, pos + 1));
+					str = str.substring(1);
 					return;
 				}
 				
 //				if (str.substring(0, cc).trim().isEmpty())
 //					System.out.println("D - Empty substring.");
 
-				final Token sub = new Token(str.substring(0, cc), report);
+				final Token sub = new Token(str.substring(0, cc), source, pos, report);
 				arguments.add(sub);
 	//			System.out.println("+ Created sub: " + sub.token);				
 	//			c = cc+1;
 				str = str.substring(cc);
+				pos += cc;
 			}
 			else
 			{
@@ -449,6 +556,7 @@ public class Token
 				System.out.println("** Token.handleArgs(): Not handling arg: " + str);
 				
 				str = str.substring(1);
+				pos += 1;
 			}
 			
 //			System.out.println("+ str after =\"" + str + "\".\n");

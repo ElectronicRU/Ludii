@@ -20,6 +20,9 @@ import main.grammar.GrammarRule;
 import main.grammar.Instance;
 import main.grammar.ParseItem;
 import main.grammar.Report;
+import main.grammar.SourceLocation;
+import main.grammar.SourceString;
+import main.grammar.Token;
 import main.options.UserSelections;
 
 //-----------------------------------------------------------------------------
@@ -101,6 +104,11 @@ public class Parser
 		final boolean        isVerbose
 	)
 	{
+		// Find unmatched quotes and brackets first, so they can be located
+		checkQuotesAndBrackets(description.raw(), report);
+		if (report.isError())
+			return false;
+		
 		if (Completer.needsCompleting(description.rawGameDescription()))
 		{
 			String rawGame = description.rawGameDescription();
@@ -253,7 +261,7 @@ public class Parser
 		
 		if (!allowExamples)
 		{
-			checkOptionsExpanded(description.expanded(), report);
+			checkOptionsExpanded(description, report);
 			if (report.isError())
 				return false;
 		}
@@ -298,7 +306,7 @@ public class Parser
 		final boolean gameOrMatch = isGameOrMatch(description.expanded());
 		if (!allowExamples || gameOrMatch)
 		{
-			checkStrings(description.expanded(), report);
+			checkStrings(description, report);
 			if (report.isError())
 				return false;
 		}
@@ -321,6 +329,82 @@ public class Parser
 		return !report.isError();
 	}
 
+	//-------------------------------------------------------------------------
+	
+	/**
+	 * Checks that quotes, brackets '(..)' and braces '{..}' are matched, and
+	 * reports the first problem with its location.
+	 */
+	private static void checkQuotesAndBrackets(final String raw, final Report report)
+	{
+		// Remove comments and metadata, as in the raw description checks
+		SourceString str = Expander.removeComments(SourceString.of(raw));
+		final int mdc = str.indexOf("(metadata");
+		if (mdc != -1)
+			str = str.substring(0, mdc).trim();
+		
+		final List<Integer> open = new ArrayList<>();  // positions of unclosed brackets
+		
+		for (int c = 0; c < str.length(); c++)
+		{
+			final char ch = str.charAt(c);
+			if (ch == '"')
+			{
+				final int cc = StringRoutines.matchingQuoteAt(str.text(), c);
+				if (cc < 0)
+				{
+					report.addError("Mismatched quotation marks '\"'.", str.location(c));
+					return;
+				}
+				c = cc;
+			}
+			else if (ch == '(' || ch == '{')
+			{
+				open.add(Integer.valueOf(c));
+			}
+			else if (ch == ')' || ch == '}')
+			{
+				if (open.isEmpty())
+				{
+					report.addError("Unmatched closing bracket '" + ch + "'.", str.location(c));
+					return;
+				}
+				final int o = open.remove(open.size() - 1).intValue();
+				final char expected = str.charAt(o) == '(' ? ')' : '}';
+				if (ch != expected)
+				{
+					final SourceLocation opened = str.location(o);
+					report.addError
+					(
+						"Closing bracket '" + ch + "' does not match '" + clauseHead(str.text(), o) + "'"
+						+ (opened == null ? "" : " on line " + opened.line(raw))
+						+ ", expected '" + expected + "'.", 
+						str.location(c)
+					);
+					return;
+				}
+			}
+		}
+		
+		if (!open.isEmpty())
+		{
+			// Report the innermost unclosed bracket
+			final int o = open.get(open.size() - 1).intValue();
+			report.addError("No closing bracket for '" + clauseHead(str.text(), o) + "'.", str.location(o));
+		}
+	}
+	
+	/**
+	 * @return The bracket at str[c] and the name after it, e.g. "(move".
+	 */
+	private static String clauseHead(final String str, final int c)
+	{
+		int cc = c + 1;
+		while (cc < str.length() && cc - c < 24 && StringRoutines.isTokenChar(str.charAt(cc)))
+			cc++;
+		return str.substring(c, cc);
+	}
+	
 	//-------------------------------------------------------------------------
 	
 	/**
@@ -398,8 +482,9 @@ public class Parser
 	/**
 	 * Check that all options have been expanded.
 	 */
-	private static void checkOptionsExpanded(final String expanded, final Report report)
+	private static void checkOptionsExpanded(final Description description, final Report report)
 	{
+		final String expanded = description.expanded();
 		int c = -1;  // start at char 0 (c+1)
 		while (true)
 		{
@@ -414,7 +499,8 @@ public class Parser
 			final char ch = expanded.charAt(c+1);
 			if (StringRoutines.isNameChar(ch))
 			{
-				report.addError("Option tag " + (expanded.substring(c, cc+1)) + " not expanded.");
+				final Token token = firstToken(description.tokenForest().tokenTree(), expanded.substring(c, c+2));
+				report.addError("Option tag " + (expanded.substring(c, cc+1)) + " not expanded.", token == null ? null : token.location());
 				return;
 			}
 		}
@@ -458,10 +544,10 @@ public class Parser
 				String error = "Couldn't find token '" + item.token().name() + "'.";
 				if (Character.isLowerCase(item.token().name().charAt(0)))
 					error += " Maybe missing bracket '(" + item.token().name() + " ...)'?";
-				report.addError(error);
+				report.addError(error, item.token().location());
 				break;
 			case Class:
-				report.addError("Couldn't find ludeme class for token '" + item.token().name() + "'.");
+				report.addError("Couldn't find ludeme class for token '" + item.token().name() + "'.", item.token().location());
 				break;
 			case Array:
 				// Not an error
@@ -524,8 +610,9 @@ public class Parser
 
 	//-------------------------------------------------------------------------
 
-	private static void checkStrings(final String expanded, final Report report)
+	private static void checkStrings(final Description description, final Report report)
 	{
+		final String expanded = description.expanded();
 		// Get number of players?
 		int numPlayers = 0;
 		
@@ -693,13 +780,33 @@ public class Parser
 
 				if (!match)
 				{
-					report.addError("Could not match string '" + str + "'. Misspelt define or item?");
+					final Token token = firstToken(description.tokenForest().tokenTree(), "\"" + str + "\"");
+					report.addError("Could not match string '" + str + "'. Misspelt define or item?", token == null ? null : token.location());
 					return;
 				}
 			}
 			
 			c = cc + 1;
 		}
+	}
+	
+	/**
+	 * @return First token (in description order) whose name contains the given text.
+	 *         The expanded description is formatted from the tokens in this order. 
+	 */
+	private static Token firstToken(final Token token, final String text)
+	{
+		if (token == null)
+			return null;
+		if (token.name() != null && token.name().contains(text))
+			return token;
+		for (final Token arg : token.arguments())
+		{
+			final Token found = firstToken(arg, text);
+			if (found != null)
+				return found;
+		}
+		return null;
 	}
 	
 	/**

@@ -42,8 +42,25 @@ public class Option
 	
 	public Option(final String str, final OptionCategory category)
 	{
-		try { interpret(str, category); } 
+		this(str, category, -1);
+	}
+
+	/**
+	 * @param offset Offset of str within the (option ...) clause, or -1 if unknown.
+	 */
+	public Option(final String str, final OptionCategory category, final int offset)
+	{
+		try { interpret(str, category, offset); } 
 		catch (Exception e) { e.printStackTrace(); }
+	}
+
+	/** @return Number of leading characters that String.trim() would remove. */
+	private static int leadingSpace(final String str)
+	{
+		int c = 0;
+		while (c < str.length() && str.charAt(c) <= ' ')
+			c++;
+		return c;
 	}
 	
 	public Option()
@@ -100,11 +117,12 @@ public class Option
 	/**
 	 * Interprets options from a given string in the new format, based on its category.
 	 */
-	void interpret(final String strIn, final OptionCategory category) throws Exception
+	void interpret(final String strIn, final OptionCategory category, final int offset) throws Exception
 	{
 		// New format:  ("2x2" <2 2>  <4>  <2> "Played on a square 2x2 board.")
 		
 		String str = strIn.trim();
+		int base = leadingSpace(strIn);  // offset of str within strIn
 		
 		if (!str.contains("(item ") || !str.contains(")"))
 			throw new Exception("Option not bracketed properly: " + str);
@@ -118,6 +136,7 @@ public class Option
 			priority++;
 			str = str.substring(0, str.length()-1);  // strip of rightmost asterisk
 		}
+		base += 1 + leadingSpace(str.substring(1, str.length()-1));
 		str = str.substring(1, str.length()-1).trim();
 				
 //		System.out.println("priority: " + priority);
@@ -141,6 +160,7 @@ public class Option
 		
 //		System.out.println("Options headings are: " + headings);
 	
+		base += cc + 1 + leadingSpace(str.substring(cc+1));
 		str = str.substring(cc+1).trim();
 		
 //		System.out.println("Reduced option string: " + str);
@@ -179,6 +199,7 @@ public class Option
 			if (c > 0 && str.charAt(c-1) == '(')
 			{
 				// Is an embedded alias "(< a b)" or "(<= a b)"
+				base += c + 1 + leadingSpace(str.substring(c+1));
 				str = str.substring(c+1).trim();
 				continue;
 			}
@@ -204,7 +225,7 @@ public class Option
 			}
 			
 			final String name = argTags.get(arguments.size());
-			final OptionArgument optArg = new OptionArgument(name, arg);
+			final OptionArgument optArg = new OptionArgument(name, arg, offset < 0 ? -1 : offset + base + c + 1);
 			arguments.add(optArg);
 
 //			System.out.println("-- optArg: " + optArg);
@@ -212,6 +233,7 @@ public class Option
 //			System.out.println("cc=" + cc);
 			
 			//str = str.substring(c+1).trim();
+			base += cc + leadingSpace(str.substring(cc));
 			str = str.substring(cc).trim();
 		}
 	}

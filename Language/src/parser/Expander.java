@@ -14,6 +14,9 @@ import main.grammar.Define;
 import main.grammar.DefineInstances;
 import main.grammar.Description;
 import main.grammar.Report;
+import main.grammar.SourceLocation;
+import main.grammar.SourceLocation.Expansion;
+import main.grammar.SourceString;
 import main.options.Option;
 import main.options.OptionArgument;
 import main.options.OptionCategory;
@@ -73,7 +76,9 @@ public class Expander
 			report.addLogLine("+++++++++++++++++++++\nExpanding:\n" + description.raw());
 		}
 
-		String str = new String(description.raw());
+		// Each character remembers where it came from in the raw description,
+		// so that errors can be reported at their position in the .lud file.
+		SourceString str = SourceString.of(description.raw());
 		
 		// Remove comments before any expansions
 		str = removeComments(str);
@@ -143,10 +148,15 @@ public class Expander
 		}
 			
 		// Tokenise expanded string to get full description
-		if (str == null || str.trim().isEmpty())
-			str = description.metadata();  // no game description, try tokenising metadata instead
-		
-		tokenise(str, description, report, isVerbose);
+		if (str == null || str.text().trim().isEmpty())
+		{
+			// No game description, try tokenising metadata instead
+			tokenise(description.metadata(), description, report, isVerbose);
+		}
+		else
+		{
+			tokenise(str, description, report, isVerbose);
+		}
 		
 //		System.out.println("Token errors = " + report.isError());
 		
@@ -159,26 +169,22 @@ public class Expander
 
 	public static String cleanUp(final String strIn, final Report report)
 	{
-		String str = strIn;
-		
+		final SourceString str = cleanUp(SourceString.withoutLocations(strIn), report);
+		return str == null ? null : str.text();
+	}
+	
+	public static SourceString cleanUp(final SourceString strIn, final Report report)
+	{
 		// Remove unneeded internal spaces
-		str = str.replaceAll("\n",  " ");
-		str = str.replaceAll("\r",  " ");
-		str = str.replaceAll("\t",  " ");
+		SourceString str = strIn.collapseWhitespace();  // "\n", "\r", "\t" and multiple spaces become " "
 		
-		while (str.contains("    "))
-			str = str.replaceAll("    ", " ");
-
-		while (str.contains("  "))
-			str = str.replaceAll("  ", " ");
-		
-		str = str.replaceAll(" \\)", "\\)");  // regex doesn't like ")"
-		str = str.replaceAll("\\( ", "\\(");  // regex doesn't like "("
-		str = str.replaceAll(" \\}", "\\}");
-		str = str.replaceAll("\\{ ", "\\{");
+		str = str.removeFromMatches(" )", 0, 1);
+		str = str.removeFromMatches("( ", 1, 2);
+		str = str.removeFromMatches(" }", 0, 1);
+		str = str.removeFromMatches("{ ", 1, 2);
 
 		while (str.contains(": "))
-			str = str.replaceAll(": ", ":");
+			str = str.removeFromMatches(": ", 1, 2);
 
 //		// Hack so that ItemCount() objects don't need to be named. 
 //		// Do this AFTER all defines have been expanded!
@@ -207,6 +213,21 @@ public class Expander
 		final Description description,
 		final Report 	  report,
 		final boolean     isVerbose
+	)
+	{
+		tokenise(str == null ? null : SourceString.withoutLocations(str), description, report, isVerbose);
+	}
+	
+	/**
+	 * Create token tree from the specified (expanded) string, 
+	 * with each token's location in the raw description.
+	 */
+	public static void tokenise
+	(
+		final SourceString str, 
+		final Description  description,
+		final Report 	   report,
+		final boolean      isVerbose
 	)
 	{
 		//description.setTokenTree(new Token(str, report));
@@ -239,6 +260,11 @@ public class Expander
 	 */
 	public static void checkDefineCase(final String str, final Report report)
 	{
+		checkDefineCase(SourceString.withoutLocations(str), report);
+	}
+	
+	private static void checkDefineCase(final SourceString str, final Report report)
+	{
 		// System.out.println(str);
 		
 		int c = 0;
@@ -256,11 +282,11 @@ public class Expander
 				while (cc < str.length() && StringRoutines.isTokenChar(str.charAt(cc)))
 					cc++;
 				
-				final String name = str.substring(c+9, cc);
+				final String name = str.text().substring(c+9, cc);
 				
 				final String msg = "Lowercase define name \"" + name + ".";
 				report.addLogLine(msg);
-				report.addWarning(msg);
+				report.addWarning(msg, str.location(c+9, cc));
 				report.addNote(msg);
 				//report.addError(msg);
 				System.out.println(msg);
@@ -276,16 +302,20 @@ public class Expander
 	 * These will typically occur when a bracketed ("Define") is expanded.
 	 * @return Game description with double brackets removed.
 	 */
-	private static String handleDoubleBrackets
+	private static SourceString handleDoubleBrackets
 	(
-		final String strIn, 
-		final Report report
+		final SourceString strIn, 
+		final Report       report
 	)
 	{
 		if (!strIn.contains("(("))
-			return new String(strIn);  // nothing to do
+			return strIn;  // nothing to do
 			
-		String str = new String(strIn);
+		// Work on the plain text, remembering which characters of strIn remain
+		String str = strIn.text();
+		final int[] kept = new int[str.length()];
+		for (int n = 0; n < kept.length; n++)
+			kept[n] = n;
 		
 		while (true)
 		{
@@ -298,7 +328,7 @@ public class Expander
 			{
 				//throw new UnclosedClauseException(str.substring(c));
 				if (report != null)
-					report.addError("Couldn't close clause '" + Report.clippedString(str.substring(c), 20) + "'.");
+					report.addError("Couldn't close clause '" + Report.clippedString(str.substring(c), 20) + "'.", strIn.location(kept[c]));
 				return null;
 			}
 		
@@ -307,16 +337,18 @@ public class Expander
 				// Remove outer brackets (front and back)
 				str = str.substring(0, cc) + str.substring(cc+1);  // remove trailing duplicates
 				str = str.substring(0, c) + str.substring(c+1);    // remove leading duplicates
+				System.arraycopy(kept, cc+1, kept, cc, str.length() + 1 - cc);
+				System.arraycopy(kept, c+1, kept, c, str.length() - c);
 			}
 			else
 			{
 				// Opening pair do not have closing pair, should never occur
 				if (report != null)
-					report.addError("Opening bracket pair '((' in '" + Report.clippedString(str.substring(c), 20) + "' does not have closing pair.");
+					report.addError("Opening bracket pair '((' in '" + Report.clippedString(str.substring(c), 20) + "' does not have closing pair.", strIn.location(kept[c]));
 				return null;
 			}
 		}
-		return str;
+		return strIn.select(kept, str.length());
 	}
 
 	//-------------------------------------------------------------------------
@@ -333,13 +365,32 @@ public class Expander
 		final Report          report
 	)
 	{
+		final SourceString str = realiseOptions(SourceString.withoutLocations(strIn), description, userSelections, report);
+		return str == null ? null : str.text();
+	}
+	
+	/**
+	 * Realise options.
+	 * @return Game description with defines expanded in-place.
+	 */
+	public static SourceString realiseOptions
+	(
+		final SourceString    strIn, 
+		final Description     description,
+		final UserSelections  userSelections,
+		final Report          report
+	)
+	{
 		description.gameOptions().clear();
 		
 		if (!strIn.contains("(option \""))
-			return new String(strIn);  // nothing to do
+			return strIn;  // nothing to do
 
-		String str = new String(strIn);		
-		str = extractOptions(str, description, report);
+		// Text of each (option ...) clause, for locating option arguments
+		final List<SourceString> clauses = new ArrayList<>();
+		
+		SourceString str = strIn;		
+		str = extractOptions(str, description, clauses, report);
 		if (report.isError() || str == null)
 			return null;
 		
@@ -369,7 +420,7 @@ public class Expander
 					// Can be valid if options are being used to define headings in the metadata
 					return str;
 				}
-				str = expandOption(str, option, report);
+				str = expandOption(str, option, clauses.get(cat), report);
 				if (report.isError() || str == null)
 					return null;
 			}
@@ -383,11 +434,12 @@ public class Expander
 	 * Stores a copy of each option and removes their definition from the game description.
 	 * @return Game description with options removed and stored in list.
 	 */
-	private static final String extractOptions
+	private static final SourceString extractOptions
 	(
-		final String      strIn,
-		final Description description,
-		final Report      report
+		final SourceString       strIn,
+		final Description        description,
+		final List<SourceString> clauses,
+		final Report             report
 	)
 	{
 		// Extracts options in this format:
@@ -400,23 +452,23 @@ public class Expander
 		//     }
 		//   )
 		
-		String str = new String(strIn);		
+		SourceString str = strIn;		
 		
 		while (str.contains("(option \""))
 		{
 			final int c = str.indexOf("(option \"");
 			
 			// Find matching closing bracket
-			int cc = StringRoutines.matchingBracketAt(str, c);
+			int cc = StringRoutines.matchingBracketAt(str.text(), c);
 			if (cc < 0 || cc >= str.length())
 			{
 				//throw new UnclosedClauseException(str.substring(c));
-				report.addError("Couldn't close clause '" + Report.clippedString(str.substring(c), 20) + "'.");
+				report.addError("Couldn't close clause '" + Report.clippedString(str.text().substring(c), 20) + "'.", str.location(c));
 				return null;
 			}
 			cc++;
 			
-			final OptionCategory category = new OptionCategory(str.substring(c, cc));
+			final OptionCategory category = new OptionCategory(str.text().substring(c, cc));
 			
 			// Check whether option args are well formed, e.g. "Step/hop move" is a bad label
 			for (final Option option : category.options())
@@ -424,13 +476,14 @@ public class Expander
 				for (final String header : option.menuHeadings())
 					if (header.contains("/"))
 					{
-						report.addError("Bad '/' in option header \"" + header + "\".");
+						report.addError("Bad '/' in option header \"" + header + "\".", str.location(c));
 						return null;
 					}
 			}
 			description.gameOptions().add(category);
+			clauses.add(str.substring(c, cc));
 
-			str = str.substring(0, c) + str.substring(cc);  // remove from source string
+			str = str.delete(c, cc);  // remove from source string
 		}
 		return str;
 	}
@@ -441,14 +494,15 @@ public class Expander
 	 * @param strIn
 	 * @return Game description with all occurrences of option expanded.
 	 */
-	private static String expandOption
+	private static SourceString expandOption
 	(
-		final String strIn, 
-		final Option option,
-		final Report report
+		final SourceString strIn, 
+		final Option       option,
+		final SourceString clause,
+		final Report       report
 	)
 	{
-		String str = new String(strIn);
+		SourceString str = strIn;
 
 		// Pass 1: Match all <Category:arg> instances first
 		for (final OptionArgument arg : option.arguments())
@@ -457,7 +511,7 @@ public class Expander
 			if (name == null)
 			{
 				//throw new IllegalArgumentException("Some option arguments are named but this one is not.");
-				report.addError("Some option arguments are named but this one is not.");
+				report.addError("Some option arguments are named but this one is not.", clause.location(0));
 				return null;
 			}
 			final String marker = "<" + option.tag() + ":" + name + ">";
@@ -468,20 +522,20 @@ public class Expander
 				if (++iterations > MAX_EXPANSIONS)
 				{
 					//throw new InvalidOptionException("An option has more than " + MAX_EXPANSIONS + " expansions.");	
-					report.addError("An option has more than " + MAX_EXPANSIONS + " expansions.");
+					report.addError("An option has more than " + MAX_EXPANSIONS + " expansions.", clause.location(0));
 					return null;
 				}
 
 				if (str.length() > MAX_CHARACTERS)
 				{
 					//throw new InvalidOptionException("The option " + option.toString() + " has more than " + MAX_CHARACTERS + " characters.");	
-					report.addError("The option " + option.toString() + " has more than " + MAX_CHARACTERS + " characters.");
+					report.addError("The option " + option.toString() + " has more than " + MAX_CHARACTERS + " characters.", clause.location(0));
 					return null;
 				}
 			
 				// Expand this instance in-place
 				final int c = str.indexOf(marker);
-				str = str.substring(0, c) + arg.expression() + str.substring(c + marker.length());
+				str = str.replace(c, c + marker.length(), optionValue(str, c, marker, option, arg, clause));
 			}
 		}
 
@@ -508,23 +562,49 @@ public class Expander
 			if (++iterations > MAX_EXPANSIONS)
 			{
 				//throw new InvalidOptionException("An option has more than " + MAX_EXPANSIONS + " expansions.");	
-				report.addError("An option has more than " + MAX_EXPANSIONS + " expansions.");
+				report.addError("An option has more than " + MAX_EXPANSIONS + " expansions.", clause.location(0));
 				return null;
 			}
 
 			if (str.length() > MAX_CHARACTERS)
 			{
 				//throw new InvalidOptionException("The option " + option.toString() + " has more than " + MAX_CHARACTERS + " characters.");	
-				report.addError("The option " + option.toString() + " has more than " + MAX_CHARACTERS + " characters.");
+				report.addError("The option " + option.toString() + " has more than " + MAX_CHARACTERS + " characters.", clause.location(0));
 				return null;
 			}
 			
 			// Expand this instance in-place
 			final int c = str.indexOf(marker);
 			final int index = 0;  //count++ % numArgs;
-			str = str.substring(0, c) + option.arguments().get(index).expression() + str.substring(c + marker.length());
+			final OptionArgument arg = option.arguments().get(index);
+			str = str.replace(c, c + marker.length(), optionValue(str, c, marker, option, arg, clause));
 		}
 		return str;
+	}
+	
+	/**
+	 * @return The option argument's expression to put in place of the marker at str[c],
+	 *         located at its position in the (option ...) clause.
+	 */
+	private static SourceString optionValue
+	(
+		final SourceString   str, 
+		final int            c,
+		final String         marker,
+		final Option         option,
+		final OptionArgument arg,
+		final SourceString   clause
+	)
+	{
+		final Expansion expansion = new Expansion
+		(
+			marker + " = \"" + String.join("/", option.menuHeadings()) + "\"", true, false, 
+			str.location(c, c + marker.length())
+		);
+		final String exprn = arg.expression();
+		if (arg.offset() >= 0 && arg.offset() + exprn.length() <= clause.length())
+			return clause.substring(arg.offset(), arg.offset() + exprn.length()).expandedBy(expansion);
+		return SourceString.generated(exprn, -1, expansion);
 	}
 
 	//-------------------------------------------------------------------------
@@ -539,10 +619,24 @@ public class Expander
 		final Report      report
 	)
 	{
+		final SourceString str = realiseRulesets(SourceString.withoutLocations(strIn), description, report);
+		return str == null ? null : str.text();
+	}
+	
+	/**
+	 * Realise rulesets.
+	 */
+	public static SourceString realiseRulesets
+	(
+		final SourceString strIn,
+		final Description  description,
+		final Report       report
+	)
+	{
 		if (!strIn.contains("(rulesets"))
 			return strIn;  // nothing to do
 	
-		final String str = extractRulesets(strIn, description, report);
+		final SourceString str = extractRulesets(strIn, description, report);
 		
 		return str;
 	}
@@ -551,16 +645,16 @@ public class Expander
 	 * Stores a copy of each ruleset and removes their definition from the game description.
 	 * @return Game description with rulesets removed and stored in list.
 	 */
-	private static final String extractRulesets
+	private static final SourceString extractRulesets
 	(
-		final String      strIn,
-		final Description description,
-		final Report      report
+		final SourceString strIn,
+		final Description  description,
+		final Report       report
 	)
 	{
 		description.clearRulesets();
 		
-		String str = new String(strIn);
+		SourceString str = strIn;
 		
 		int c = str.indexOf("(rulesets");
 		if (c < 0)
@@ -570,16 +664,16 @@ public class Expander
 			return null;
 		}
 			
-		int cc = StringRoutines.matchingBracketAt(str, c);
+		int cc = StringRoutines.matchingBracketAt(str.text(), c);
 		if (cc < 0)
 		{
 			//throw new BadSyntaxException("No closing bracket ')' in rulesets.", str);
-			report.addError("No closing bracket ')' in rulesets '" + Report.clippedString(str.substring(c), 20) + "'.");		
+			report.addError("No closing bracket ')' in rulesets '" + Report.clippedString(str.text().substring(c), 20) + "'.", str.location(c));		
 			return null;
 		}
 
-		String rulesetsStr = str.substring(c + "(rulesets".length(), cc).trim();
-		str = str.substring(0, c) + str.substring(cc + 1);  // remove rulesets from game description
+		SourceString rulesetsStr = str.substring(c + "(rulesets".length(), cc).trim();
+		str = str.delete(c, cc + 1);  // remove rulesets from game description
 
 		// Process this rulesets string
 		while (true)
@@ -588,14 +682,14 @@ public class Expander
 			if (c < 0)
 				break;  // no more rulesets
 			
-			cc = StringRoutines.matchingBracketAt(rulesetsStr, c);
+			cc = StringRoutines.matchingBracketAt(rulesetsStr.text(), c);
 			if (cc < 0)
 			{
 				//throw new BadSyntaxException("No closing bracket ')' in ruleset.", rulesetsStr);
-				report.addError("No closing bracket ')' in ruleset '" + Report.clippedString(rulesetsStr.substring(c), 20) + "'.");
+				report.addError("No closing bracket ')' in ruleset '" + Report.clippedString(rulesetsStr.text().substring(c), 20) + "'.", rulesetsStr.location(c));
 				return null;
 			}
-			String rulesetStr = rulesetsStr.substring(c, cc+1);
+			String rulesetStr = rulesetsStr.text().substring(c, cc+1);
 			
 			int priorityIndex = cc + 1;
 			while (priorityIndex < rulesetsStr.length() && rulesetsStr.charAt(priorityIndex) == '*')
@@ -615,14 +709,14 @@ public class Expander
 			if (c < 0)
 				break;  // no more rulesets
 			
-			cc = StringRoutines.matchingBracketAt(str, c);
+			cc = StringRoutines.matchingBracketAt(str.text(), c);
 			if (cc < 0)
 			{
 				//throw new BadSyntaxException("No closing bracket ')' in extra rulesets.", str);
-				report.addError("No closing bracket ')' in extra rulesets '" + Report.clippedString(str.substring(c), 20) + "'.");
+				report.addError("No closing bracket ')' in extra rulesets '" + Report.clippedString(str.text().substring(c), 20) + "'.", str.location(c));
 				return null;
 			}
-			str = str.substring(0, c) + str.substring(cc);  // remove this extra set of rulesets
+			str = str.delete(c, cc);  // remove this extra set of rulesets
 		}
 		return str;
 	}
@@ -639,21 +733,35 @@ public class Expander
 		final Map<String, DefineInstances> defineInstances
 	)
 	{
+		final SourceString str = expandDefines(SourceString.withoutLocations(strIn), report, defineInstances);
+		return str == null ? null : str.text();
+	}
+	
+	/**
+	 * Expand defines iteratively until no more expansions occur.
+	 */
+	public static SourceString expandDefines
+	(
+		final SourceString strIn,
+		final Report report, 
+		final Map<String, DefineInstances> defineInstances
+	)
+	{
 		// Load game AI metadata define (if any)
-		final Define knownAIDefine = loadKnownAIDefine(strIn, report);
+		final Define knownAIDefine = loadKnownAIDefine(strIn.text(), report);
 		if (report.isError())
 			return null;
 		
 		// Expand defines
 		int defineIterations = 0;
-		String str = strIn;
+		SourceString str = strIn;
 		while (true)
 		{
-			final String strDef = expandDefinesPass(str, knownAIDefine, report, defineInstances);
+			final SourceString strDef = expandDefinesPass(str, knownAIDefine, report, defineInstances);
 			if (report.isError())
 				return null;
 			
-			if (str.equals(strDef))
+			if (str.text().equals(strDef.text()))
 				break;  // no more defines
 			str = strDef;
 
@@ -661,7 +769,7 @@ public class Expander
 			{
 				// Probably an infinite loop, e.g. (define "A" "B") (define "B" "A")
 				//throw new DefineExpansionException("A suspected infinitely recursive define.");
-				report.addError("Suspected infinitely recursive define.");
+				report.addError("Suspected infinitely recursive define.", str.location(0));
 				return null;
 			}
 		}
@@ -671,19 +779,20 @@ public class Expander
 	/**
 	 * Expand current set of defines, which may expand into more defines.
 	 */
-	private static String expandDefinesPass
+	private static SourceString expandDefinesPass
 	(
-		final String strIn, 
+		final SourceString strIn, 
 		final Define knownAIDefine,
 		final Report report, 
 		final Map<String, DefineInstances> defineInstances
 	)
 	{
 		final List<Define> defines = new ArrayList<>();
+		final List<SourceString> bodies = new ArrayList<>();  // define expressions, located in the game description
 		
 		final Map<String, Define> knownDefines = KnownDefines.getKnownDefines().knownDefines();
 		
-		String str = extractDefines(strIn, defines, report);
+		SourceString str = extractDefines(strIn, defines, bodies, report);
 		if (report.isError())
 			return null;
 
@@ -699,11 +808,12 @@ public class Expander
 			do 
 			{
 				didExpand[0] = false;
-				for (final Define def : defines)
+				for (int d = 0; d < defines.size(); d++)
 				{	
+					final Define def = defines.get(d);
 					if (str.contains(def.tag()))
 					{
-						str = expandDefine(str, def, didExpand, report, defineInstances);
+						str = expandDefine(str, def, bodies.get(d), didExpand, report, defineInstances);
 						if (report.isError())
 							return null;
 					}
@@ -713,11 +823,11 @@ public class Expander
 			} while (didExpand[0]);
 	
 			// Secondly, expand all predefined defines as thoroughly as possible except in the metadata
-			String metadata = "";
+			SourceString metadata = SourceString.withoutLocations("");
 			final int c = str.indexOf("(metadata");
 			if (c >= 0)
 			{
-				metadata = str.substring(c, StringRoutines.matchingBracketAt(str, c) + 1);
+				metadata = str.substring(c, StringRoutines.matchingBracketAt(str.text(), c) + 1);
 				str = str.substring(0, c);
 			}
 			do 
@@ -728,7 +838,7 @@ public class Expander
 					final Define def = entry.getValue();
 					if (str.contains(def.tag()))
 					{
-						str = expandDefine(str, def, didExpand, report, defineInstances);
+						str = expandDefine(str, def, null, didExpand, report, defineInstances);
 						if (report.isError())
 							return null;
 					}
@@ -736,7 +846,7 @@ public class Expander
 				if (didExpand[0])
 					didExpandAny = true;
 			} while (didExpand[0]);
-			str = str + metadata;
+			str = SourceString.concat(str, metadata);
 
 			// Thirdly, expand known game AI metadata define (if found)
 			if (knownAIDefine != null)
@@ -744,7 +854,7 @@ public class Expander
 				if (str.contains(knownAIDefine.tag()))
 				{
 					didExpand[0] = false;
-					str = expandDefine(str, knownAIDefine, didExpand, report, defineInstances);
+					str = expandDefine(str, knownAIDefine, null, didExpand, report, defineInstances);
 					if (report.isError())
 						return null;
 			
@@ -769,12 +879,30 @@ public class Expander
 		final Report report
 	)
 	{
+		final SourceString str = extractDefines(SourceString.withoutLocations(strIn), defines, new ArrayList<SourceString>(), report);
+		return str == null ? null : str.text();
+	}
+	
+	/**
+	 * Stores a copy of each define, and its expression located in the game 
+	 * description, and removes their definition from the game description.
+	 * @return Game description with defines removed and stored in list.
+	 */
+	private static SourceString extractDefines
+	(
+		final SourceString       strIn, 
+		final List<Define>       defines,
+		final List<SourceString> bodies,
+		final Report             report
+	)
+	{
 		final int[] extent = new int[2];  // char indices of opening and closing brackets
+		final SourceString[] body = new SourceString[1];
 		
-		String str = new String(strIn);
+		SourceString str = strIn;
 		while (str.contains("(define "))
 		{		
-			final Define define = interpretDefine(str, extent, report, false);
+			final Define define = interpretDefine(str, extent, body, report, false);
 			if (report != null && report.isError())
 				return null;
 				
@@ -785,7 +913,8 @@ public class Expander
 			}
 			
 			defines.add(define);
-			str = str.substring(0, extent[0]) + str.substring(extent[1]+1);
+			bodies.add(body[0]);
+			str = str.delete(extent[0], extent[1]+1);
 		}
 		return str;
 	}
@@ -805,22 +934,38 @@ public class Expander
 		final boolean isKnown
 	)
 	{
+		return interpretDefine(SourceString.withoutLocations(str), extent, null, report, isKnown);
+	}
+	
+	/**
+	 * @param body If not null, body[0] is set to the define's expression located in str.
+	 * @return The real define.
+	 */
+	private static Define interpretDefine
+	(
+		final SourceString   str, 
+		final int[]          extent, 
+		final SourceString[] body,
+		final Report         report, 
+		final boolean        isKnown
+	)
+	{
 		// 1. Remove opening and closing brackets
 		int c = str.indexOf("(define ");
 		if (c < 0)
 			return null;  // not a define
 		
-		final int cc = StringRoutines.matchingBracketAt(str, c);
+		final int cc = StringRoutines.matchingBracketAt(str.text(), c);
 		if (cc < 0)
 		{
 //			System.out.println("** Bad define string: " + str);
 //			throw new BadSyntaxException("define", "Badly formed define. Should start and end with `(define' and end with a bracket.");
 			if (report != null)
-				report.addError("Could not close '(define ...' in '" + Report.clippedString(str.substring(c), 20) + "'.");
+				report.addError("Could not close '(define ...' in '" + Report.clippedString(str.text().substring(c), 20) + "'.", str.location(c));
 			return null;
 		}		
 
-		String desc = str.substring(c+1, cc).trim();
+		SourceString desc = str.substring(c+1, cc).trim();
 	
 		if (extent != null)
 		{
@@ -844,18 +989,20 @@ public class Expander
 		{
 //			throw new BadSyntaxException("define", "Badly formed define. Should be start (define \"name\".");
 			if (report != null)
-				report.addError("Badly formed '(define \"name\"...' in '" + Report.clippedString(desc, 20) + "'.");
+				report.addError("Badly formed '(define \"name\"...' in '" + Report.clippedString(desc.text(), 20) + "'.", desc.location(0));
 			return null;
 		}
 			
 		// Find the label for the define (first String in quotes)
 		final int openingQuoteIdx = desc.indexOf("\"");
 		final int closingQuoteIdx = desc.indexOf("\"", openingQuoteIdx + 1);
-		final String key = desc.substring(openingQuoteIdx, closingQuoteIdx + 1);
+		final String key = desc.text().substring(openingQuoteIdx, closingQuoteIdx + 1);
 	
 		desc = desc.substring(c+1).trim();
 	
-		final Define define = new Define(key, desc, isKnown);
+		final Define define = new Define(key, desc.text(), isKnown);
+		if (body != null)
+			body[0] = desc;
 		
 		//System.out.println("Define is: " + define);
 		
@@ -866,16 +1013,17 @@ public class Expander
 	 * @param strIn
 	 * @return Game description with all occurrences of define expanded.
 	 */
-	private static String expandDefine
+	private static SourceString expandDefine
 	(
-		final String    strIn, 
-		final Define    define, 
-		final boolean[] didExpand,
-		final Report report, 
+		final SourceString strIn, 
+		final Define       define, 
+		final SourceString body,
+		final boolean[]    didExpand,
+		final Report       report, 
 		final Map<String, DefineInstances> defineInstances
 	)
 	{
-		String str = new String(strIn);
+		SourceString str = strIn;
 
 //		System.out.println("Expanding define: " + define.tag() + "...");
 		
@@ -889,14 +1037,14 @@ public class Expander
 			if (++iterations > MAX_EXPANSIONS)
 			{
 //				throw new DefineExpansionException("A define has more than " + MAX_EXPANSIONS + " expansions.");	
-				report.addError("Define has more than " + MAX_EXPANSIONS + " expansions '" + Report.clippedString(str, 20) + "'.");
+				report.addError("Define has more than " + MAX_EXPANSIONS + " expansions '" + Report.clippedString(str.text(), 20) + "'.", str.location(c));
 				return null;
 			}
 
 			if (str.length() > MAX_CHARACTERS)
 			{
 //				throw new DefineExpansionException("A define has more than " + MAX_CHARACTERS + " characters.");	
-				report.addError("Define has more than " + MAX_CHARACTERS + " characters '" + Report.clippedString(str, 20) + "'.");
+				report.addError("Define has more than " + MAX_CHARACTERS + " characters '" + Report.clippedString(str.text(), 20) + "'.", str.location(c));
 				return null;
 			}
 
@@ -905,31 +1053,40 @@ public class Expander
 			if (c == -1)
 				break;  // no more occurrences
 			
-			if (protectedSubstring(str, c))
+			if (protectedSubstring(str.text(), c))
 			{
 				// Protected substring found
 				continue;
 			}
+			
+			// Where the define is used (its name)
+			final Expansion expansion = new Expansion(define.tag(), false, define.isKnown(), str.location(c, c + len));
 			
 			int cc = c + len-1;  // if no brackets
 			if (str.charAt(c-1) == '(')
 			{
 				// Take brackets into account
 				c--;
-				cc = StringRoutines.matchingBracketAt(str, c);					
+				cc = StringRoutines.matchingBracketAt(str.text(), c);					
 				if (cc < 0 || cc >= str.length())
 				{
 //					throw new BadSyntaxException("define", "Failed to handle parameter in define.");
-					report.addError("Failed to handle parameter in define '" + Report.clippedString(str.substring(c), 20) + "'.");
+					report.addError("Failed to handle parameter in define '" + Report.clippedString(str.text().substring(c), 20) + "'.", str.location(c));
 					return null;
 				}
 			}
-			final String argString  = str.substring(c, cc+1).trim();	
-			final List<String> args = extractDefineArgs(argString, report);
+			final SourceString argString  = str.substring(c, cc+1).trim();	
+			final List<SourceString> args = extractDefineArgs(argString, report);
 			if (report.isError())
 				return null;
+			
+			// Define expression as produced by this expansion. Known defines are
+			// not in the game description, so they are located where they are used.
+			final SourceString expression = (body != null)
+				? body.expandedBy(expansion)
+				: SourceString.generated(define.expression(), -1, expansion);
 				
-			final String exprn = expandDefineArgs(define, args, report);
+			final SourceString exprn = expandDefineArgs(expression, args, report);
 			if (report.isError())
 				return null;
 			
@@ -942,37 +1099,37 @@ public class Expander
 					defIn = new DefineInstances(define);
 					defineInstances.put(define.tag(), defIn);
 				}
-				defIn.addInstance(new String(exprn));
+				defIn.addInstance(new String(exprn.text()));
 			}
 			
 			// Do the expansion
-			str = str.substring(0, c) + exprn + str.substring(cc+1);
+			str = str.replace(c, cc+1, exprn);
 			didExpand[0] = true;
 		}
-		str = str.replace("<DELETE_ME>", "");  // remove null parameter placeholders
+		str = str.remove("<DELETE_ME>");  // remove null parameter placeholders
 
 		return str;
 	}
 	
 	//-------------------------------------------------------------------------
 
-	private static final List<String> extractDefineArgs
+	private static final List<SourceString> extractDefineArgs
 	(
-		final String argString,
-		final Report report
+		final SourceString argString,
+		final Report       report
 	)
 	{
-		final List<String> args = new ArrayList<String>();
+		final List<SourceString> args = new ArrayList<SourceString>();
 
-		String str = new String(argString.trim());
+		SourceString str = argString.trim();
 		
 		if (str.charAt(0) == '(')
 		{
-			final int cc = StringRoutines.matchingBracketAt(str, 0); 
+			final int cc = StringRoutines.matchingBracketAt(str.text(), 0); 
 			if (cc == -1)
 			{
 //				throw new BadSyntaxException("define", "Failed to read bracketed clause from: " + str + ".");
-				report.addError("Failed to read bracketed clause '(...)' from '" + Report.clippedString(str, 20) + "'.");
+				report.addError("Failed to read bracketed clause '(...)' from '" + Report.clippedString(str.text(), 20) + "'.", str.location(0));
 				return null;
 			}
 			str = str.substring(1, cc);
@@ -996,11 +1153,11 @@ public class Expander
 			if (StringRoutines.isOpenBracket(str.charAt(0)))
 			{
 				// Read in bracketed clause
-				aTo = StringRoutines.matchingBracketAt(str, 0);
+				aTo = StringRoutines.matchingBracketAt(str.text(), 0);
 				if (aTo == -1)
 				{
 //					throw new BadSyntaxException("define", "Failed to read bracketed clause from: " + str + ".");
-					report.addError("Failed to read bracketed clause from '" + Report.clippedString(str, 20) + "'.");
+					report.addError("Failed to read bracketed clause from '" + Report.clippedString(str.text(), 20) + "'.", str.location(0));
 					return null;
 				}
 				aTo++;  // step past closing bracket
@@ -1008,11 +1165,11 @@ public class Expander
 			else if (str.charAt(0) == '"')
 			{
 				// Read in named bracketed clause
-				aTo = StringRoutines.matchingQuoteAt(str, 0);
+				aTo = StringRoutines.matchingQuoteAt(str.text(), 0);
 				if (aTo == -1)
 				{
 //					throw new BadSyntaxException("define", "Failed to read quoted clause \"...\" from: " + str + ".");
-					report.addError("Failed to read quoted clause '\"...\"' from '" + Report.clippedString(str, 20) + "'.");
+					report.addError("Failed to read quoted clause '\"...\"' from '" + Report.clippedString(str.text(), 20) + "'.", str.location(0));
 					return null;
 				}
 				aTo++;  // step past closing bracket
@@ -1028,12 +1185,13 @@ public class Expander
 						// Named parameter, check if remaining of expression is bracketed
 						if (StringRoutines.isOpenBracket(str.charAt(aTo+1)))
 						{
-							aTo = StringRoutines.matchingBracketAt(str, aTo+1);
+							final int from = aTo + 1;
+							aTo = StringRoutines.matchingBracketAt(str.text(), from);
 							if (aTo == -1)
 							{
 //								throw new BadSyntaxException("define", "Failed to read bracketed clause '{...}' from: " + str + ".");
 								report.addError("Failed to read bracketed clause '{...}' from '" + 
-													Report.clippedString(str, 20) + "'.");
+													Report.clippedString(str.text(), 20) + "'.", str.location(from));
 								return null;
 							}
 							aTo++;  // step past closing bracket
@@ -1047,22 +1205,22 @@ public class Expander
 			if (aTo >= str.length())
 				aTo = str.length();
 			
-			final String arg = str.substring(0, aTo);
+			final SourceString arg = str.substring(0, aTo);
 			
-			args.add(new String(arg));
+			args.add(arg);
 			str = str.substring(aTo).trim();
 		}
 		return args;
 	}
 	
-	private static String expandDefineArgs
+	private static SourceString expandDefineArgs
 	(
-		final Define       define, 
-		final List<String> args,
-		final Report       report
+		final SourceString       expression, 
+		final List<SourceString> args,
+		final Report             report
 	)
 	{
-		String exprn = new String(define.expression());
+		SourceString exprn = expression;
 
 		for (int n = 0; n < MAX_DEFINE_ARGS; n++)
 		{
@@ -1078,7 +1236,7 @@ public class Expander
 				{
 //					throw new DefineExpansionException("A define has more than " + MAX_EXPANSIONS + " expansions (inner loop).");				
 					report.addError("Define has more than " + MAX_EXPANSIONS + " expansions '" + 
-										Report.clippedString(exprn, 20) + "'.");
+										Report.clippedString(exprn.text(), 20) + "'.", exprn.location(0));
 					return null;
 				}
 
@@ -1086,17 +1244,17 @@ public class Expander
 				{
 //					throw new DefineExpansionException("A define has more than " + MAX_CHARACTERS + " characters (inner loop exprn).");	
 					report.addError("Define has more than " + MAX_CHARACTERS + " characters '" + 
-										Report.clippedString(exprn, 20) + "'.");
+										Report.clippedString(exprn.text(), 20) + "'.", exprn.location(0));
 					return null;
 				}
 
 				final int m = exprn.indexOf(marker);
 
-				String arg = "<DELETE_ME>";  // mark for deletion
-				if (n < args.size() && !args.get(n).equals(DEFINE_PARAMETER_PLACEHOLDER))
+				SourceString arg = exprn.generatedAt("<DELETE_ME>", m);  // mark for deletion
+				if (n < args.size() && !args.get(n).text().equals(DEFINE_PARAMETER_PLACEHOLDER))
 					arg = args.get(n);
 
-				exprn = exprn.substring(0, m) + arg + exprn.substring(m+2);
+				exprn = exprn.replace(m, m+2, arg);
 				
 //				System.out.println("- expanding exprn: " + exprn);
 				
@@ -1285,10 +1443,24 @@ public class Expander
 		final Report report
 	)
 	{
+		final SourceString str = expandRanges(SourceString.withoutLocations(strIn), report);
+		return str == null ? null : str.text();
+	}
+	
+	/**
+	 * @param strIn
+	 * @return Game description with all number range occurrences expanded.
+	 */
+	public static SourceString expandRanges
+	(
+		final SourceString strIn,
+		final Report       report
+	)
+	{
 		if (!strIn.contains(".."))
 			return strIn;  // nothing to do
 		
-		String str = new String(strIn);
+		SourceString str = strIn;
 
 		int ref = 1;
 		boolean inCompletion = false;
@@ -1316,19 +1488,19 @@ public class Expander
 					while (c >= 0 && Character.isDigit(str.charAt(c)))
 						c--;
 					c++;
-					final String strM = str.substring(c, ref);
+					final String strM = str.text().substring(c, ref);
 					final int m = Integer.parseInt(strM);
 	
 					c = ref + 2;
 					while (c < str.length() && Character.isDigit(str.charAt(c)))
 						c++;
-					final String strN = str.substring(ref+2, c);
+					final String strN = str.text().substring(ref+2, c);
 					final int n = Integer.parseInt(strN);
 	
 					if (Math.abs(n - m) > MAX_RANGE)
 					{
 						//throw new BadRangeException(MAX_RANGE);
-						report.addError("Range exceeded maximum of " + MAX_RANGE + ".");
+						report.addError("Range exceeded maximum of " + MAX_RANGE + ".", str.location(ref));
 						return null;
 					}
 					
@@ -1344,7 +1516,7 @@ public class Expander
 						sub += step + " ";
 					}
 	
-					str = str.substring(0, ref) + sub + str.substring(ref+2);
+					str = str.replace(ref, ref+2, str.generatedAt(sub, ref));
 					ref += sub.length();
 				}
 			}
@@ -1363,10 +1535,24 @@ public class Expander
 		final Report report
 	)
 	{
+		final SourceString str = expandSiteRanges(SourceString.withoutLocations(strIn), report);
+		return str == null ? null : str.text();
+	}
+	
+	/**
+	 * @param strIn
+	 * @return Game description with all site range occurrences expanded.
+	 */
+	public static SourceString expandSiteRanges
+	(
+		final SourceString strIn,
+		final Report       report
+	)
+	{
 		if (!strIn.contains(".."))
 			return strIn;  // nothing to do
 		
-		String str = new String(strIn);
+		SourceString str = strIn;
 
 		boolean inCompletion = false;
 		int ref = 1;
@@ -1392,7 +1578,7 @@ public class Expander
 					while (c >= 0 && str.charAt(c) != '"')
 						c--;
 									
-					final String strC = str.substring(c+1, ref-1);
+					final String strC = str.text().substring(c+1, ref-1);
 	//				System.out.println("strC: " + strC);
 					
 					int d = ref + 3;
@@ -1400,21 +1586,21 @@ public class Expander
 						d++;
 					d++;
 									
-					final String strD = str.substring(ref+3, d-1);
+					final String strD = str.text().substring(ref+3, d-1);
 	//				System.out.println("strD: " + strD);
 					
 	//				System.out.println("Range: " + str.substring(c, d));
 					
 					if (strC.length() < 2 || !StringRoutines.isLetter(strC.charAt(0)))
 					{
-						report.addError("Bad 'from' coordinate in site range: " + str.substring(c, d));
+						report.addError("Bad 'from' coordinate in site range: " + str.text().substring(c, d), str.location(c, d));
 						return null;
 					}			
 					final int fromChar = Character.toUpperCase(strC.charAt(0)) - 'A';
 					
 					if (strD.length() < 2 || !StringRoutines.isLetter(strD.charAt(0)))
 					{
-						report.addError("Bad 'to' coordinate in site range: " + str.substring(c, d));
+						report.addError("Bad 'to' coordinate in site range: " + str.text().substring(c, d), str.location(c, d));
 						return null;
 					}			
 					final int toChar = Character.toUpperCase(strD.charAt(0)) - 'A';
@@ -1433,7 +1619,7 @@ public class Expander
 						for (int n = fromNum; n < toNum + 1; n++)
 							sub += "\"" + (char)('A' + m) + (n) + "\" ";
 	
-					str = str.substring(0, c) + sub.trim() + str.substring(d);
+					str = str.replace(c, d, str.generatedAt(sub.trim(), c));
 					ref += sub.length();
 				}
 			}
@@ -1453,9 +1639,9 @@ public class Expander
 	 * @param options The Game options with which we're compiling.
 	 * @return Game description with metadata removed and stored in expandedMetadataString.
 	 */
-	private static String extractMetadata
+	private static SourceString extractMetadata
 	(
-		final String         strIn, 
+		final SourceString   strIn, 
 		final Description    description,
 		final UserSelections userSelections,
 		final Report         report
@@ -1466,16 +1652,16 @@ public class Expander
 			return strIn;  // no metadata to extract
 		
 		// Find matching closing bracket
-		final int cc = StringRoutines.matchingBracketAt(strIn, c);
+		final int cc = StringRoutines.matchingBracketAt(strIn.text(), c);
 		if (cc < 0)
 		{
 			//throw new BadSyntaxException("metadata", "Failed to close (metadata...");
 			report.addError("Failed to close '(metadata' in '" + 
-								Report.clippedString(strIn.substring(c), 20) + "'.");
+								Report.clippedString(strIn.text().substring(c), 20) + "'.", strIn.location(c));
 			return null;
 		}
 
-		String str = strIn.substring(c, cc+1);
+		String str = strIn.text().substring(c, cc+1);
 		
 //		// Check if next char is '{'
 //		int b = 9;  // skip "(metadata "
@@ -1499,7 +1685,7 @@ public class Expander
 	
 		description.setMetadata(new String(str));
 
-		final String removed = strIn.substring(0, c) + strIn.substring(cc+1);
+		final SourceString removed = strIn.delete(c, cc+1);
 		return removed;
 	}
 
@@ -1709,15 +1895,23 @@ public class Expander
 	 */
 	public static String removeComments(final String strIn)
 	{
+		return removeComments(SourceString.withoutLocations(strIn)).text();
+	}
+	
+	/**
+	 * Remove user comments from file (but not from within strings).
+	 */
+	public static SourceString removeComments(final SourceString strIn)
+	{
 		// TODO: Only remove comments outside strings!
 		
-		String str = new String(strIn);
+		SourceString str = strIn;
 		int c = 0;
 		while (c < str.length()-1)
 		{
 			if (str.charAt(c) == '"')
 			{
-				c = StringRoutines.matchingQuoteAt(str, c) + 1;
+				c = StringRoutines.matchingQuoteAt(str.text(), c) + 1;
 				if (c <= 0)
 				{
 					// Something went wrong: probably not a comment, might be  
@@ -1731,7 +1925,7 @@ public class Expander
 				int cc = c + 2;
 				while (cc < str.length() && str.charAt(cc) != '\n')
 					cc++;
-				str = str.substring(0, c) + str.substring(cc);  // remove to end of line
+				str = str.delete(c, cc);  // remove to end of line
 			}
 			else
 			{

@@ -39,6 +39,15 @@ public class TokenForest
 
 	public void populate(final String strIn, final Report report) 
 	{
+		populate(strIn == null ? null : SourceString.withoutLocations(strIn), report);
+	}
+	
+	/**
+	 * Populate from expanded text that knows where each character came from 
+	 * in the raw game description, so that tokens have locations.
+	 */
+	public void populate(final SourceString strIn, final Report report) 
+	{
 		tokenTrees.clear();
 		
 		if (strIn == null || strIn.isEmpty())
@@ -47,17 +56,17 @@ public class TokenForest
 			return;
 		}
 		
-		String str = new String(strIn).trim();
+		SourceString str = strIn.trim();
 		while (true)
 		{
 			final int c = str.indexOf("(");
 			if (c < 0)
 				break;
 			
-			final int cc = StringRoutines.matchingBracketAt(str, c);
+			final int cc = StringRoutines.matchingBracketAt(str.text(), c);
 			if (cc < 0)
 			{
-				report.addError("Couldn't close clause '" + Report.clippedString(str.substring(c), 20) + "'.");
+				report.addError("Couldn't close clause '" + Report.clippedString(str.text().substring(c), 20) + "'.", str.location(c));
 				return;
 			}
 			

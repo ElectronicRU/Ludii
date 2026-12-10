@@ -495,13 +495,13 @@ public class ParseItem
 			if (parent == null)
 			{
 				final String clause = Report.clippedString(tokenClause(), 32);
-				report.addError("Unexpected syntax '" + clause + "'.");
+				report.addError("Unexpected syntax '" + clause + "'.", token.location());
 			}
 			else
 			{
 				final String clause = Report.clippedString(tokenClause(), 24);
 				final String parentClause = Report.clippedString(parent.tokenClause(), 32);
-				report.addError("Unexpected syntax '" + clause + "' in '" + parentClause +"'.");
+				report.addError("Unexpected syntax '" + clause + "' in '" + parentClause +"'.", token.location());
 			}
 		}
 		

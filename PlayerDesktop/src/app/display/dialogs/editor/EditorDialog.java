@@ -18,6 +18,7 @@ import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.MouseMotionAdapter;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
@@ -65,6 +66,7 @@ import main.Constants;
 import main.EditorHelpData;
 import main.grammar.Description;
 import main.grammar.Report;
+import main.grammar.SourceLocation;
 import manager.Manager;
 import other.location.FullLocation;
 import parser.Parser;
@@ -93,6 +95,13 @@ public class EditorDialog extends JDialog
 	final boolean useColouredText;
 	final JTextPane textArea;
 	final JLabel verifiedByParser;
+	
+	/** Highlight of the bracket matching the one at the caret. */
+	Object bracketHighlight = null;
+	
+	/** Highlights of errors from the last parse or compile, and their messages. */
+	final List<Object> errorHighlights = new ArrayList<>();
+	final List<String> errorMessages = new ArrayList<>();
 	
 	String pasteBuffer = "";
 	SuggestionDialog suggestion = null; 
@@ -214,6 +223,7 @@ public class EditorDialog extends JDialog
 		
 		addMouseListener(app);
 //		addMouseMotionListener(textArea);
+		addErrorTooltips();
 	}
 	
 	//-------------------------------------------------------------------------
@@ -472,7 +482,11 @@ public class EditorDialog extends JDialog
 	
 	void highlightMatchingBracket()
 	{
-		textArea.getHighlighter().removeAllHighlights();
+		if (bracketHighlight != null)
+		{
+			textArea.getHighlighter().removeHighlight(bracketHighlight);
+			bracketHighlight = null;
+		}
 		final int caretPos = textArea.getCaretPosition();
 		String prevChar;
 		try
@@ -497,7 +511,7 @@ public class EditorDialog extends JDialog
 			{
 				Highlighter highlighter = textArea.getHighlighter();
 				HighlightPainter painter = new DefaultHighlighter.DefaultHighlightPainter(Color.YELLOW);
-				highlighter.addHighlight(matchingCharLocation, matchingCharLocation+1, painter);
+				bracketHighlight = highlighter.addHighlight(matchingCharLocation, matchingCharLocation+1, painter);
 			}
 		}
 		catch (BadLocationException e)
@@ -750,7 +764,8 @@ public class EditorDialog extends JDialog
 			@Override
 			public void actionPerformed(final ActionEvent e)
 			{
-				GameSetup.compileAndShowGame(app, textAreaFullDocument(), false);
+				final String desc = textAreaFullDocument();
+				showErrors(GameSetup.compileAndShowGame(app, desc, false), desc);
 			}
 		};
 
@@ -801,7 +816,8 @@ public class EditorDialog extends JDialog
 			@Override
 			public void actionPerformed(final ActionEvent e)
 			{
-				GameSetup.compileAndShowGame(app, textAreaFullDocument(), true);
+				final String desc = textAreaFullDocument();
+				showErrors(GameSetup.compileAndShowGame(app, desc, true), desc);
 			}
 		};
 
@@ -908,19 +924,97 @@ public class EditorDialog extends JDialog
 		try 
 		{
 			final Description gameDescription = new Description(gameStr);
+			final Report report = new Report();
 			final boolean success = Parser.parseTest
 									(
 										gameDescription, 
 										manager.settingsManager().userSelections(), 
-										new Report(),
+										report,
 										false
 									);
 			wasVerifiedByParser(success ? true : false);
+			showErrors(report, gameStr);
 		} 
 		catch (final Exception e) 
 		{
 			wasVerifiedByParser(false);			
 		}
+	}
+
+	//-------------------------------------------------------------------------
+	
+	/**
+	 * Highlights the errors in the report that have a location in the text, 
+	 * replacing any previous error highlights. Errors inside a define are also
+	 * highlighted where the define is used.
+	 * 
+	 * @param report Report from parsing or compiling desc (may be null).
+	 * @param desc   The text that was parsed, which must still be the editor's text.
+	 */
+	void showErrors(final Report report, final String desc)
+	{
+		final Highlighter highlighter = textArea.getHighlighter();
+		for (final Object highlight : errorHighlights)
+			highlighter.removeHighlight(highlight);
+		errorHighlights.clear();
+		errorMessages.clear();
+		
+		if (report == null || !desc.equals(textAreaFullDocument()))
+			return;
+		
+		final HighlightPainter errorPainter = new DefaultHighlighter.DefaultHighlightPainter(new Color(255, 160, 160));
+		final HighlightPainter usePainter   = new DefaultHighlighter.DefaultHighlightPainter(new Color(255, 215, 215));
+		for (final String error : report.errors())
+			for (final SourceLocation location : report.locations(error))
+			{
+				addErrorHighlight(location.resolve(), errorPainter, error);
+				
+				for (SourceLocation.Expansion exp = location.expansion(); exp != null; exp = exp.usedAt().expansion())
+					addErrorHighlight(exp.usedAt().resolve(), usePainter, error + " (in " + exp + ")");
+			}
+	}
+	
+	private void addErrorHighlight(final SourceLocation location, final HighlightPainter painter, final String message)
+	{
+		final int length = textArea.getDocument().getLength();
+		if (location.start() < 0 || location.start() >= length)
+			return;
+		try
+		{
+			final int end = Math.min(length, Math.max(location.end(), location.start() + 1));
+			errorHighlights.add(textArea.getHighlighter().addHighlight(location.start(), end, painter));
+			errorMessages.add(message);
+		}
+		catch (final BadLocationException e)
+		{
+			// carry on
+		}
+	}
+	
+	/**
+	 * Shows the error message as a tooltip when the mouse is over an error highlight.
+	 */
+	private void addErrorTooltips()
+	{
+		textArea.addMouseMotionListener(new MouseMotionAdapter()
+		{
+			@Override
+			public void mouseMoved(final MouseEvent e)
+			{
+				final int pos = textArea.viewToModel(e.getPoint());
+				String tip = null;
+				for (int n = 0; n < errorHighlights.size(); n++)
+				{
+					final Highlighter.Highlight highlight = (Highlighter.Highlight) errorHighlights.get(n);
+					if (pos >= highlight.getStartOffset() && pos < highlight.getEndOffset())
+					{
+						tip = errorMessages.get(n);
+						break;
+					}
+				}
+				textArea.setToolTipText(tip);
+			}
+		});
 	}
 
 	//-------------------------------------------------------------------------
@@ -1141,4 +1235,4 @@ public class EditorDialog extends JDialog
 
 	
 	
-}
+}
